@@ -88,7 +88,7 @@ bun run dev
 - `bun run report:extract`: extract election data from archives to `raw-data/`
 
 ### Card Image Generation
-- `bun run generate-images`: generate share images (automatically starts/stops dev server if needed)
+- `bun run generate-images`: build the site and generate share images in `build/share/` using Puppeteer Chrome or `CHROME_PATH`
   - Processes images in parallel (default: 5 concurrent, set `CONCURRENCY` env var to adjust)
   - Skips unchanged images (only regenerates when source data is newer than PNG)
 - Card image validation is included in the test suite (`bun test`)
@@ -105,9 +105,9 @@ The build script automatically sets `RANKED_VOTE_DB` to `report_pipeline/reports
 
 ## Deployment
 
-Deploys are handled by GitHub Pages via `.github/workflows/deploy-rcv-report.yml`:
+Deploys are handled by GitHub Pages via `.github/workflows/deploy.yml`:
 
-- On push to `main`/`master`, CI installs dependencies, builds, and publishes `build/` to Pages
+- On push to `main`/`master`, CI installs dependencies, builds, generates and verifies share images, and publishes `build/` to Pages
 
 ## Working with Election Data
 
@@ -158,7 +158,6 @@ report_pipeline/
    git add report_pipeline/archives/us/ca/alameda/2025/06/
    git add report_pipeline/election-metadata/us/ca/alameda.json
    git add report_pipeline/reports.sqlite3
-   git add static/share/us/ca/alameda/2025/06/
    git commit -m "Add Alameda June 2025 election"
    git push
    ```
@@ -177,7 +176,7 @@ See [DATA-WORKFLOW.md](report_pipeline/DATA-WORKFLOW.md) for complete documentat
   - `scripts/compute-rcv-analysis.ts`: Analysis (pairwise, Condorcet, Smith set, etc.)
   - `scripts/init-database.ts`: SQLite schema
 - `static/`: static assets copied to build
-  - `static/share/`: Generated card images for social media sharing (committed)
+- `build/share/`: Generated card images for social media sharing (published with the build)
 - `report_pipeline/`: Election data and configuration
   - `election-metadata/`: Election configuration JSON files (committed)
   - `archives/`: Compressed election data (git LFS, committed)
@@ -216,11 +215,10 @@ cp -r /source raw-data/us/ca/alameda/2025/06/
 # Edit election-metadata/us/ca/alameda.json
 cd ..
 bun scripts/preprocess.ts   # Generate reports
-bun run generate-images     # Generate share images
 cd report_pipeline
 ./compress-to-archives.sh
 cd ..
-git add report_pipeline/archives/ report_pipeline/reports.sqlite3 static/share/
+git add report_pipeline/archives/ report_pipeline/reports.sqlite3
 ```
 
 ## Troubleshooting

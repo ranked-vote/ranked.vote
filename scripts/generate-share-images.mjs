@@ -1,614 +1,147 @@
+import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
+import { copyFile, mkdir, mkdtemp, rename, rm } from "node:fs/promises";
+import { dirname, join, resolve, sep } from "node:path";
 import puppeteer from "puppeteer";
-import fs from "fs/promises";
-import path from "path";
-import { stat } from "fs/promises";
-import { spawn, execSync } from "child_process";
-import { promisify } from "util";
-import { exec } from "child_process";
 
-const execAsync = promisify(exec);
+const buildDirectory = resolve("build");
+const cacheDirectory = resolve(".share-image-cache");
+const width = 1200;
+const height = 630;
+const renderInputs = [
+  import.meta.path,
+  "bun.lock",
+  "src/app.html",
+  "src/routes/+layout.svelte",
+  "src/routes/card/[...path]/+page.svelte",
+  "src/routes/card/[...path]/+page.ts",
+  "src/components/candidates.ts",
+  "src/components/report_components/Sankey.svelte",
+  "src/components/report_components/VoteCounts.svelte",
+  "src/tooltip.ts",
+  "static/card.css",
+  "static/style.css",
+];
 
-let detectedPort = 3000;
-let devServerProcess = null;
-const databasePath = "report_pipeline/reports.sqlite3";
-
-// Logging utilities
-const logLevels = {
-  DEBUG: 0,
-  INFO: 1,
-  WARN: 2,
-  ERROR: 3,
-};
-
-let currentLogLevel = logLevels.INFO;
-
-function log(level, message, data = null) {
-  if (level < currentLogLevel) return;
-
-  const prefix =
-    {
-      [logLevels.DEBUG]: "🔍",
-      [logLevels.INFO]: "ℹ️",
-      [logLevels.WARN]: "⚠️",
-      [logLevels.ERROR]: "❌",
-    }[level] || "ℹ️";
-
-  const timestamp = new Date().toISOString().split("T")[1].slice(0, -1);
-  if (data) {
-    console.log(`${prefix} [${timestamp}] ${message}`, data);
-  } else {
-    console.log(`${prefix} [${timestamp}] ${message}`);
-  }
+export function cardCacheKey(renderer, report) {
+  // Report pages expose more data than the card renders.
+  return createHash("sha256").update(JSON.stringify([
+    renderer,
+    report.info.jurisdictionName,
+    report.info.officeName,
+    report.candidates.map(({ name }) => name),
+    report.rounds.map(({ allocations, transfers }) => ({ allocations, transfers })),
+    report.totalVotes,
+  ])).digest("hex");
 }
 
-function logProgress(current, total, prefix = "Processing") {
-  const percent = ((current / total) * 100).toFixed(1);
-  const barLength = 30;
-  const filled = Math.floor((current / total) * barLength);
-  const bar = "█".repeat(filled) + "░".repeat(barLength - filled);
-  process.stdout.write(
-    `\r${prefix}: [${bar}] ${current}/${total} (${percent}%)`,
+async function rendererKey(browser) {
+  const hash = createHash("sha256").update(
+    JSON.stringify([process.platform, process.arch, await browser.version()]),
   );
-  if (current === total) {
-    process.stdout.write("\n");
+  for (const input of renderInputs) {
+    hash.update(createHash("sha256").update(await Bun.file(input).bytes()).digest());
   }
+  return hash.digest("hex");
 }
 
-// Optimize PNG using oxipng if available, otherwise skip silently
-async function optimizePng(filePath) {
+function reportPaths() {
+  const db = new Database(process.env.RANKED_VOTE_DB || "report_pipeline/reports.sqlite3", { readonly: true });
   try {
-    // Check if oxipng is available by trying to run it
-    try {
-      execSync("oxipng --version", { encoding: "utf8", stdio: "ignore" });
-    } catch {
-      // oxipng not found, skip optimization
-      return;
-    }
-
-    // Get file size before optimization
-    const statsBefore = await stat(filePath);
-    const sizeBefore = statsBefore.size;
-
-    // Run oxipng with optimization level 2 (good balance of speed vs compression)
-    // -o 2: optimization level 2
-    // --strip safe: remove safe-to-remove metadata
-    await execAsync(`oxipng -o 2 --strip safe "${filePath}"`);
-
-    // Get file size after optimization
-    const statsAfter = await stat(filePath);
-    const sizeAfter = statsAfter.size;
-    const saved = sizeBefore - sizeAfter;
-    const percentSaved = ((saved / sizeBefore) * 100).toFixed(1);
-
-    if (saved > 0) {
-      log(
-        logLevels.DEBUG,
-        `Optimized ${path.basename(filePath)}: ${(sizeBefore / 1024).toFixed(1)}KB → ${(sizeAfter / 1024).toFixed(1)}KB (${percentSaved}% saved)`,
-      );
-    }
-  } catch (error) {
-    // Log but don't fail - optimization is optional
-    log(
-      logLevels.DEBUG,
-      `PNG optimization skipped for ${path.basename(filePath)}: ${error.message}`,
-    );
+    return db.query("SELECT path || '/' || office AS path FROM reports ORDER BY path, office")
+      .all().map(({ path }) => path);
+  } finally {
+    db.close();
   }
 }
 
-// Simple page setup helper
-async function setupPage(page) {
-  await page.setDefaultTimeout(10000);
-  await page.setViewport({
-    width: 1200,
-    height: 630,
-    deviceScaleFactor: 1,
-  });
-
-  // Force light mode - never use dark mode for card images
-  await page.emulateMediaFeatures([
-    { name: "prefers-color-scheme", value: "light" },
-  ]);
-
-  // Optimize page loading - block unnecessary resources
-  await page.setRequestInterception(true);
-  page.on("request", (req) => {
-    const resourceType = req.resourceType();
-    const url = req.url();
-
-    if (
-      resourceType === "image" ||
-      resourceType === "font" ||
-      resourceType === "media" ||
-      url.includes("stats.paulbutler.org") ||
-      url.includes("analytics") ||
-      url.includes("tracking")
-    ) {
-      req.abort();
-    } else {
-      req.continue();
-    }
-  });
+async function pngExists(path) {
+  const file = Bun.file(path);
+  if (!(await file.exists()) || file.size < 33) return false;
+  const header = Buffer.from(await file.slice(0, 24).arrayBuffer());
+  return header.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex")) &&
+    header.readUInt32BE(16) === width && header.readUInt32BE(20) === height;
 }
 
-// Process reports in parallel with concurrency limit
-async function processBatch(
-  reports,
-  browser,
-  concurrency = 5,
-  onProgress = null,
-) {
-  const results = [];
-  const total = reports.length;
-  let processed = 0;
-
-  for (let i = 0; i < reports.length; i += concurrency) {
-    const batch = reports.slice(i, i + concurrency);
-    const batchStartTime = Date.now();
-
-    log(
-      logLevels.DEBUG,
-      `Starting batch ${Math.floor(i / concurrency) + 1} (${batch.length} reports)`,
-    );
-
-    const batchResults = await Promise.all(
-      batch.map(async (report) => {
-        const result = await processReport(report, browser);
-        processed++;
-        if (onProgress) {
-          onProgress(processed, total);
-        }
-        return result;
-      }),
-    );
-
-    const batchTime = Date.now() - batchStartTime;
-    const batchSuccess = batchResults.filter(
-      (r) => r.success && !r.skipped,
-    ).length;
-    const batchSkipped = batchResults.filter(
-      (r) => r.success && r.skipped,
-    ).length;
-    const batchFailed = batchResults.filter((r) => !r.success).length;
-
-    log(
-      logLevels.DEBUG,
-      `Batch complete: ${batchSuccess} generated, ${batchSkipped} skipped, ${batchFailed} failed (${batchTime}ms)`,
-    );
-
-    results.push(...batchResults);
-  }
-
-  return results;
-}
-
-async function processReport(report, browser, retries = 1) {
-  const reportPath = report.path;
-  const outputPath = `static/share/${reportPath}.png`;
-  const outputDir = path.dirname(outputPath);
-  const reportStartTime = Date.now();
-
+async function renderCard(browser, server, reportPath) {
+  const page = await browser.newPage();
   try {
-    // Check if image already exists and is newer than the report database
-    try {
-      const [imageStat, databaseStat] = await Promise.all([
-        stat(outputPath),
-        stat(databasePath),
-      ]);
+    await page.setViewport({ width, height, deviceScaleFactor: 1 });
+    await page.emulateMediaFeatures([{ name: "prefers-color-scheme", value: "light" }]);
+    await page.setRequestInterception(true);
+    page.on("request", (request) => {
+      // Keep fonts and other resources independent of third-party services.
+      if (request.url().startsWith(server.url.href)) request.continue();
+      else request.abort();
+    });
 
-      if (imageStat.mtimeMs >= databaseStat.mtimeMs) {
-        return {
-          success: true,
-          skipped: true,
-          path: reportPath,
-          time: Date.now() - reportStartTime,
-        };
-      }
-    } catch {
-      // File doesn't exist or can't be stat'd, proceed with generation
-    }
-
-    await fs.mkdir(outputDir, { recursive: true });
-
-    const page = await browser.newPage();
-    try {
-      await setupPage(page);
-
-      const url = `http://localhost:${detectedPort}/card/${reportPath}`;
-      const loadStartTime = Date.now();
-
-      await page.goto(url, {
-        waitUntil: "domcontentloaded",
-        timeout: 15000,
-      });
-
-      await page.waitForSelector(".card", { timeout: 10000 });
-
-      // Wait for page to be ready
-      await page.waitForFunction(
-        () => {
-          const card = document.querySelector(".card");
-          if (!card) return false;
-
-          const header = card.querySelector(".electionHeader");
-          if (!header || !header.textContent?.trim()) return false;
-
-          const svgs = card.querySelectorAll("svg");
-          if (svgs.length === 0) {
-            return true;
-          }
-
-          return Array.from(svgs).every((svg) => {
-            return (
-              svg.children.length > 0 ||
-              (svg.getAttribute("width") && svg.getAttribute("height")) ||
-              svg.innerHTML.trim().length > 0
-            );
-          });
-        },
-        { timeout: 10000 },
-      );
-
-      await new Promise((resolve) => setTimeout(resolve, 200));
-
-      const element = await page.$(".card");
-      if (!element) {
-        throw new Error("Card element not found");
-      }
-
-      await element.screenshot({
-        path: outputPath,
-        type: "png",
-        omitBackground: false,
-      });
-
-      // Optimize PNG immediately after generation
-      await optimizePng(outputPath);
-
-      const totalTime = Date.now() - reportStartTime;
-      const loadTime = Date.now() - loadStartTime;
-
-      return {
-        success: true,
-        skipped: false,
-        path: reportPath,
-        time: totalTime,
-        loadTime,
-      };
-    } catch (error) {
-      if (retries > 0) {
-        await page.close();
-        await new Promise((resolve) => setTimeout(resolve, 500));
-        return processReport(report, browser, retries - 1);
-      }
-      throw error;
-    } finally {
-      await page.close();
-    }
-  } catch (error) {
-    return {
-      success: false,
-      skipped: false,
-      path: reportPath,
-      error: error.message,
-      time: Date.now() - reportStartTime,
-    };
+    const response = await page.goto(new URL(`card/${reportPath}`, server.url).href, {
+      waitUntil: "networkidle0",
+    });
+    if (!response?.ok()) throw new Error(`Card page unavailable for ${reportPath}`);
+    await page.evaluate(() => document.fonts.ready);
+    await page.waitForSelector(".card", { visible: true });
+    return await page.screenshot({ type: "png", clip: { x: 0, y: 0, width, height } });
+  } finally {
+    await page.close();
   }
 }
 
 async function generateShareImages() {
-  const scriptStartTime = Date.now();
-  log(logLevels.INFO, "Starting share image generation");
-
-  // Set log level from environment
-  if (process.env.DEBUG === "1" || process.env.DEBUG === "true") {
-    currentLogLevel = logLevels.DEBUG;
-  }
-
-  const chromePath =
-    process.env.CHROME_PATH ||
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-  log(logLevels.INFO, `Using Chrome executable: ${chromePath}`);
+  const paths = reportPaths();
+  await mkdir(cacheDirectory, { recursive: true });
+  const staging = await mkdtemp(join(cacheDirectory, "render-"));
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const filename = resolve(buildDirectory, "." + decodeURIComponent(new URL(request.url).pathname));
+      if (!filename.startsWith(buildDirectory + sep)) return new Response(null, { status: 404 });
+      const file = Bun.file(filename);
+      if (await file.exists()) return new Response(file);
+      const page = Bun.file(filename + ".html");
+      return await page.exists() ? new Response(page) : new Response(null, { status: 404 });
+    },
+  });
 
   let browser;
-
+  let generated = 0;
   try {
-    const browserStartTime = Date.now();
     browser = await puppeteer.launch({
-      headless: "new",
-      args: [
-        "--no-sandbox",
-        "--disable-setuid-sandbox",
-        "--disable-dev-shm-usage",
-        "--disable-gpu",
-        "--disable-extensions",
-        "--disable-background-timer-throttling",
-        "--disable-backgrounding-occluded-windows",
-        "--disable-renderer-backgrounding",
-        "--disable-features=TranslateUI",
-        "--disable-ipc-flooding-protection",
-        "--disable-web-security",
-        "--disable-features=VizDisplayCompositor",
-      ],
-      executablePath: chromePath,
+      executablePath: process.env.CHROME_PATH || undefined,
+      args: ["--no-sandbox", "--disable-dev-shm-usage"],
     });
-
-    const browserInitTime = Date.now() - browserStartTime;
-    log(logLevels.DEBUG, `Browser launched in ${browserInitTime}ms`);
-
-    // Read the report index from the running application.
-    const indexStartTime = Date.now();
-    const indexResponse = await fetch(
-      `http://localhost:${detectedPort}/api/reports.json`,
-    );
-    if (!indexResponse.ok) {
-      throw new Error(
-        `Failed to load report index: ${indexResponse.status} ${indexResponse.statusText}`,
-      );
-    }
-    const index = await indexResponse.json();
-    const indexLoadTime = Date.now() - indexStartTime;
-    log(logLevels.DEBUG, `Index loaded in ${indexLoadTime}ms`);
-
-    // Flatten all contests from all elections, filtering out empty reports.
-    const reports = [];
-    const skippedEmpty = [];
-    for (const election of index.elections || []) {
-      for (const contest of election.contests || []) {
-        // Skip empty reports (no candidates, no rounds, or no ballots)
-        if (
-          contest.numCandidates === 0 ||
-          contest.numRounds === 0 ||
-          contest.winner === "No Winner"
-        ) {
-          skippedEmpty.push(`${election.path}/${contest.office}`);
-          continue;
+    const renderer = await rendererKey(browser);
+    for (let offset = 0; offset < paths.length; offset += 5) {
+      const results = await Promise.allSettled(paths.slice(offset, offset + 5).map(async (reportPath) => {
+        const report = await Bun.file(join(buildDirectory, "api", reportPath, "report.json")).json();
+        const key = cardCacheKey(renderer, report);
+        const image = join(cacheDirectory, key + ".png");
+        if (!(await pngExists(image))) {
+          const stagedImage = join(staging, key + ".png");
+          // Identical cards may share a cache key. Use a unique temporary file per render.
+          const temporaryImage = stagedImage + "." + crypto.randomUUID();
+          await Bun.write(temporaryImage, await renderCard(browser, server, reportPath));
+          if (!(await pngExists(temporaryImage))) throw new Error(`Invalid PNG for ${reportPath}`);
+          await rename(temporaryImage, image);
+          generated++;
         }
-
-        const reportPath = `${election.path}/${contest.office}`;
-
-        reports.push({
-          path: reportPath,
-          election: election,
-          contest: contest,
-        });
+        const output = join(buildDirectory, "share", reportPath + ".png");
+        await mkdir(dirname(output), { recursive: true });
+        await copyFile(image, output);
+        if (!(await pngExists(output))) throw new Error(`Invalid deployed image for ${reportPath}`);
+      }));
+      const failures = results.filter((result) => result.status === "rejected");
+      if (failures.length) {
+        throw new AggregateError(failures.map(({ reason }) => reason), "Share image generation failed");
       }
     }
-
-    if (skippedEmpty.length > 0) {
-      log(logLevels.INFO, `Skipped ${skippedEmpty.length} empty reports:`, {
-        reports: skippedEmpty,
-      });
-    }
-    log(logLevels.INFO, `Found ${reports.length} reports to process`);
-
-    // Determine concurrency
-    const concurrency = parseInt(process.env.CONCURRENCY || "5", 10);
-
-    log(logLevels.INFO, `Configuration: concurrency=${concurrency}`);
-
-    // Process with progress tracking
-    const results = await processBatch(
-      reports,
-      browser,
-      concurrency,
-      (current, total) => {
-        logProgress(current, total, "Generating images");
-      },
-    );
-
-    const scriptTotalTime = Date.now() - scriptStartTime;
-    const successCount = results.filter((r) => r.success && !r.skipped).length;
-    const skippedCount = results.filter((r) => r.success && r.skipped).length;
-    const failureCount = results.filter((r) => !r.success).length;
-
-    // Summary output
-    log(logLevels.INFO, "\n" + "=".repeat(60));
-    log(logLevels.INFO, "Generation Summary");
-    log(logLevels.INFO, "=".repeat(60));
-    log(logLevels.INFO, `✅ Generated: ${successCount}`);
-    log(logLevels.INFO, `⏭️  Skipped (up to date): ${skippedCount}`);
-    if (failureCount > 0) {
-      log(logLevels.WARN, `❌ Failed: ${failureCount}`);
-    }
-    log(
-      logLevels.INFO,
-      `⏱️  Total time: ${(scriptTotalTime / 1000).toFixed(2)}s`,
-    );
-
-    // Calculate timing statistics
-    const processedResults = results.filter((r) => r.success && !r.skipped);
-    if (processedResults.length > 0) {
-      const times = processedResults.map((r) => r.time);
-      const loadTimes = processedResults.map((r) => r.loadTime || 0);
-
-      const avgTime = times.reduce((sum, t) => sum + t, 0) / times.length;
-      const avgLoadTime =
-        loadTimes.reduce((sum, t) => sum + t, 0) / loadTimes.length;
-      const minTime = Math.min(...times);
-      const maxTime = Math.max(...times);
-      const p50Time = times.sort((a, b) => a - b)[
-        Math.floor(times.length * 0.5)
-      ];
-      const p95Time = times.sort((a, b) => a - b)[
-        Math.floor(times.length * 0.95)
-      ];
-
-      log(logLevels.INFO, "\nTiming Statistics:");
-      log(logLevels.INFO, `  Average load time: ${avgLoadTime.toFixed(1)}ms`);
-      log(logLevels.INFO, `  Average total time: ${avgTime.toFixed(1)}ms`);
-      log(logLevels.INFO, `  Min/Max: ${minTime}ms / ${maxTime}ms`);
-      log(logLevels.INFO, `  P50/P95: ${p50Time}ms / ${p95Time}ms`);
-      log(
-        logLevels.INFO,
-        `  Throughput: ${((processedResults.length / scriptTotalTime) * 1000).toFixed(2)} reports/second`,
-      );
-    }
-
-    if (failureCount > 0) {
-      log(logLevels.ERROR, "\nFailed Reports:");
-      results
-        .filter((r) => !r.success)
-        .forEach((r) => {
-          log(logLevels.ERROR, `  ${r.path}: ${r.error}`);
-        });
-    }
-  } catch (error) {
-    log(logLevels.ERROR, "Fatal error during image generation", {
-      error: error.message,
-      stack: error.stack,
-    });
-    throw error;
+    console.log(`Share images: ${generated} generated, ${paths.length - generated} reused, ${paths.length} verified in build/share.`);
   } finally {
-    if (browser) {
-      try {
-        await browser.close();
-        log(logLevels.DEBUG, "Browser closed");
-      } catch (error) {
-        log(logLevels.ERROR, "Error closing browser", {
-          error: error.message,
-        });
-      }
-    }
+    server.stop(true);
+    await browser?.close();
+    await rm(staging, { recursive: true, force: true });
   }
 }
 
-// Check if dev server is running and detect which port
-async function checkDevServer() {
-  const ports = [3000, 5173, 3001];
-
-  for (const port of ports) {
-    try {
-      const response = await fetch(`http://localhost:${port}`);
-      if (response.ok) {
-        log(logLevels.INFO, `Dev server detected on port ${port}`);
-        detectedPort = port;
-        return { running: true, port };
-      }
-    } catch {
-      continue;
-    }
-  }
-
-  return { running: false };
-}
-
-// Start dev server and wait for it to be ready
-async function startDevServer() {
-  log(logLevels.INFO, "Starting dev server...");
-
-  const env = {
-    ...process.env,
-    RANKED_VOTE_DB: databasePath,
-  };
-
-  // Use spawn without shell to avoid security warning
-  devServerProcess = spawn("bun", ["run", "dev"], {
-    env,
-    stdio: "ignore",
-    shell: false,
-  });
-
-  devServerProcess.on("error", (error) => {
-    log(logLevels.ERROR, "Failed to start dev server", {
-      error: error.message,
-    });
-  });
-
-  // Wait for server to be ready
-  const ports = [3000, 5173, 3001];
-  const maxAttempts = 30;
-  const checkInterval = 1000;
-
-  log(logLevels.DEBUG, `Waiting for dev server (max ${maxAttempts}s)...`);
-
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    await new Promise((resolve) => setTimeout(resolve, checkInterval));
-
-    for (const port of ports) {
-      try {
-        const response = await fetch(`http://localhost:${port}`, {
-          signal: AbortSignal.timeout(500),
-        });
-        if (response.ok) {
-          log(logLevels.INFO, `✅ Dev server ready on port ${port}`);
-          detectedPort = port;
-          return;
-        }
-      } catch {
-        continue;
-      }
-    }
-
-    if (attempt % 5 === 4) {
-      log(logLevels.DEBUG, `Still waiting... (${attempt + 1}/${maxAttempts})`);
-    }
-  }
-
-  throw new Error(`Dev server failed to start after ${maxAttempts} seconds`);
-}
-
-// Stop dev server
-function stopDevServer() {
-  if (devServerProcess) {
-    log(logLevels.INFO, "Stopping dev server...");
-    devServerProcess.kill();
-    devServerProcess = null;
-  }
-}
-
-// Cleanup on exit
-process.on("SIGINT", () => {
-  stopDevServer();
-  process.exit(0);
-});
-
-process.on("SIGTERM", () => {
-  stopDevServer();
-  process.exit(0);
-});
-
-// Run the script
-(async () => {
-  let serverWasRunning = false;
-
-  try {
-    // Check if server is already running
-    const serverStatus = await checkDevServer();
-
-    if (!serverStatus.running) {
-      // Start server if not running
-      await startDevServer();
-    } else {
-      serverWasRunning = true;
-      log(logLevels.INFO, "Using existing dev server");
-    }
-
-    // Generate images
-    await generateShareImages();
-
-    // Count generated images
-    try {
-      const imageCount = execSync(
-        'find static/share -name "*.png" 2>/dev/null | wc -l',
-        { encoding: "utf8" },
-      ).trim();
-      log(
-        logLevels.INFO,
-        `\n📊 Total share images in static/share: ${imageCount}`,
-      );
-    } catch {
-      // Ignore if find fails
-    }
-  } catch (error) {
-    log(logLevels.ERROR, "Fatal error in main execution", {
-      error: error.message,
-      stack: error.stack,
-    });
-    process.exit(1);
-  } finally {
-    // Only stop server if we started it
-    if (!serverWasRunning) {
-      stopDevServer();
-    }
-  }
-})();
+if (import.meta.main) await generateShareImages();

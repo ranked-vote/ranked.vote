@@ -32,9 +32,21 @@ jobs:
       - name: Typecheck
         run: bun run check
 
-      - name: Test and build
+      - name: Test
+        run: bun test
+
+      - name: Setup Chrome
+        uses: browser-actions/setup-chrome@v2
+        id: chrome
+
+      - name: Cache share images
+        uses: actions/cache@v4
+        with:
+          path: .share-image-cache
+          key: share-images-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: share-images-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Build and verify share images
         env:
-          RANKED_VOTE_DB: ${{ github.workspace }}/report_pipeline/reports.sqlite3
-        run: |
-          bun test
-          bun run build
+          CHROME_PATH: ${{ steps.chrome.outputs.chrome-path }}
+        run: bun run generate-images

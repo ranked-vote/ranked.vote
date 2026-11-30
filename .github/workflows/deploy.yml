@@ -31,17 +31,26 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Validate reports and build
-        env:
-          RANKED_VOTE_DB: ${{ github.workspace }}/report_pipeline/reports.sqlite3
+      - name: Test and prepare the static database
         run: |
-          # Run tests (includes election winner validation and card image validation)
-          echo "Running tests..."
           bun test
-          # Copy database to static directory for Datasette Lite access
           cp report_pipeline/reports.sqlite3 static/reports.sqlite3
-          # Build the site
-          bun run build
+
+      - name: Setup Chrome
+        uses: browser-actions/setup-chrome@v2
+        id: chrome
+
+      - name: Cache share images
+        uses: actions/cache@v4
+        with:
+          path: .share-image-cache
+          key: share-images-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: share-images-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Build and verify share images
+        env:
+          CHROME_PATH: ${{ steps.chrome.outputs.chrome-path }}
+        run: bun run generate-images
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v5
