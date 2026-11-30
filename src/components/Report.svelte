@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ReportHistory from "./ReportHistory.svelte";
   import type {
     IContestReport,
     Allocatee,
@@ -161,6 +162,8 @@
       {/if}
       {#if report.info.notes}{" "}{report.info.notes}{/if}
     </p>
+
+    <ReportHistory reportPath={`${report.info.jurisdictionPath}/${report.info.electionPath}/${report.info.office}`} />
     {#if hasCandidates}
       {#if report.condorcet != null && report.winner != null}
         <p>

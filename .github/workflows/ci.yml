@@ -19,6 +19,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           lfs: false # Skip LFS files - archives aren't needed for build
 
       - name: Setup Bun
