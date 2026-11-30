@@ -1,3 +1,4 @@
+import { reportHistoryPlugin } from "./vite/report-history.ts";
 import adapter from "@sveltejs/adapter-static";
 import { sveltekit } from "@sveltejs/kit/vite";
 import { vitePreprocess } from "@sveltejs/vite-plugin-svelte";
@@ -34,6 +35,11 @@ function getPrerenderEntries() {
 
 export default defineConfig({
   plugins: [
+    reportHistoryPlugin({
+      databasePaths: ["report_pipeline/reports.sqlite3"],
+      legacyReportsPath: "report_pipeline/reports",
+      openSnapshot: (path) => new Database(path, { readonly: true }),
+    }),
     sveltekit({
       preprocess: vitePreprocess({ script: true }),
       adapter: adapter({
