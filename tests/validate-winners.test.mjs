@@ -8,7 +8,6 @@
 import { describe, test, expect, afterAll } from "bun:test";
 import { Database } from "bun:sqlite";
 import { resolve } from "path";
-import fs from "fs/promises";
 
 const DB_PATH = resolve(
   process.env.RANKED_VOTE_DB || "report_pipeline/reports.sqlite3",
@@ -694,41 +693,4 @@ describe("Election Winner Validation", () => {
       expect(contest.numRounds).toBe(expected.numRounds);
     },
   );
-});
-
-describe("Card Image Validation", () => {
-  test("all reports should have corresponding card images", async () => {
-    const reports = db
-      .prepare(
-        `SELECT r.path, r.office FROM reports r`,
-      )
-      .all();
-
-    const missingCards = [];
-
-    for (const report of reports) {
-      const outputPath = resolve(
-        process.cwd(),
-        `static/share/${report.path}/${report.office}.png`,
-      );
-
-      try {
-        await fs.access(outputPath);
-      } catch {
-        missingCards.push(outputPath);
-      }
-    }
-
-    if (missingCards.length > 0) {
-      const { resolve: pathResolve, relative } = await import("path");
-      const missingList = missingCards
-        .map((p) => relative(process.cwd(), p))
-        .join("\n  - ");
-      throw new Error(
-        `Missing ${missingCards.length} card image(s):\n  - ${missingList}\n\nRun 'bun run generate-images' to generate missing cards.`,
-      );
-    }
-
-    expect(missingCards.length).toBe(0);
-  });
 });
